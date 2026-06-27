@@ -21,6 +21,9 @@ n       = 1             # generate this many (seed increments per clip)
 # image = waves.png      # absolute, or relative to this prompt file
 # ...or just drop a same-named image beside this file (waves.txt + waves.png) and
 # it's picked up automatically. The text prompt then describes the desired motion.
+# fit = crop          # how a non-matching aspect ratio fits a FIXED-size model
+#                     # (CogVideoX 720x480): crop (cover, default) | pad | stretch
+#                     # Wan/LTX ignore this — they render at the image's own ratio.
 
 # --- big output ---
 # upscale = 2           # render native, then 2x EACH FRAME with Real-ESRGAN (slow)
