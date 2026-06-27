@@ -77,5 +77,28 @@ services:
       HF_TOKEN: ${HF_TOKEN:-}
       PYTORCH_CUDA_ALLOC_CONF: ${ALLOC_CONF:-}
 
+  # --- CogVideoX-5B-I2V: the higher-quality image-to-video option. Mature in
+  #     diffusers, fits 16GB with offload, slower than LTX. IMAGE-TO-VIDEO ONLY
+  #     (the "-I2V" checkpoint) — drop a same-named image beside each prompt.
+  #     Locked to 720x480 / 49 frames @ 8fps.
+  cog:
+    <<: *common
+    profiles: ["cog"]
+    environment:
+      MODEL_TYPE: cog
+      MODEL: ${COG_MODEL:-THUDM/CogVideoX-5b-I2V}
+      TAG: cog
+      DEVICE: cuda
+      STEPS: ${COG_STEPS:-50}
+      CFG: ${COG_CFG:-6.0}
+      WIDTH: ${COG_WIDTH:-720}
+      HEIGHT: ${COG_HEIGHT:-480}
+      NUM_FRAMES: ${COG_FRAMES:-49}
+      FPS: ${COG_FPS:-8}
+      OFFLOAD: ${COG_OFFLOAD:-1}
+      NEGATIVE: ${NEGATIVE:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+      PYTORCH_CUDA_ALLOC_CONF: ${ALLOC_CONF:-}
+
 volumes:
   hf-cache:

@@ -60,19 +60,35 @@ DEVICE  = os.getenv("DEVICE", "cuda")
 TAG     = os.getenv("TAG", "").strip()
 
 if not KIND:
-    KIND = "ltx" if re.search(r"ltx", MODEL, re.I) else "wan"
+    if re.search(r"ltx", MODEL, re.I):
+        KIND = "ltx"
+    elif re.search(r"cogvideo", MODEL, re.I):
+        KIND = "cog"
+    else:
+        KIND = "wan"
 if not TAG:
     TAG = KIND
 
-# Per-model defaults. Wan likes ~40 steps / cfg 5; LTX ~50 steps / cfg 3.
-_ltx = KIND == "ltx"
-STEPS   = int(os.getenv("STEPS", "50" if _ltx else "40"))
-CFG     = float(os.getenv("CFG", "3.0" if _ltx else "5.0"))
-# Native render size. Both models compose best near their training resolution.
-WIDTH   = int(os.getenv("WIDTH", "704" if _ltx else "832"))
-HEIGHT  = int(os.getenv("HEIGHT", "480"))
-FRAMES  = int(os.getenv("NUM_FRAMES", os.getenv("FRAMES", "121" if _ltx else "81")))
-FPS     = int(os.getenv("FPS", "24" if _ltx else "16"))
+# Is the loaded checkpoint an image-to-video model? CogVideoX and Wan2.1 ship
+# SEPARATE I2V checkpoints (different latent channels) -> we load their I2V
+# pipeline directly. LTX / Wan-TI2V use one checkpoint for both modes. Inferred
+# from the model name; force with I2V=1.
+BASE_I2V = (bool(re.search(r"i2v|image.?to.?video", MODEL, re.I))
+            or _bool(os.getenv("I2V"), default=False))
+
+# Per-model render defaults: (steps, cfg, width, height, frames, fps).
+_DEFAULTS = {
+    "wan": (40, 5.0, 832, 480, 81, 16),
+    "ltx": (50, 3.0, 704, 480, 121, 24),
+    "cog": (50, 6.0, 720, 480, 49, 8),     # CogVideoX is trained at 720x480, 49f@8fps
+}
+_d = _DEFAULTS.get(KIND, _DEFAULTS["wan"])
+STEPS   = int(os.getenv("STEPS", str(_d[0])))
+CFG     = float(os.getenv("CFG", str(_d[1])))
+WIDTH   = int(os.getenv("WIDTH", str(_d[2])))
+HEIGHT  = int(os.getenv("HEIGHT", str(_d[3])))
+FRAMES  = int(os.getenv("NUM_FRAMES", os.getenv("FRAMES", str(_d[4]))))
+FPS     = int(os.getenv("FPS", str(_d[5])))
 
 # Video transformers + text encoders are large -> CPU offload on by default so a
 # clip fits in 16GB. Turn off (OFFLOAD=0) on a bigger card for speed.
@@ -116,9 +132,15 @@ def _free():
             pass
 
 
+# Spatial rounding granularity per model (Wan needs /16, LTX /32). CogVideoX is
+# locked to its training resolution and is special-cased in build_job, not here.
+_SNAP_MULT = {"wan": 16, "ltx": 32, "cog": 16}
+
+
 def snap(x):
-    """Round a spatial dimension to a multiple of 32 (safe for both Wan and LTX)."""
-    return max(256, int(round(x / 32)) * 32)
+    """Round a spatial dimension to this model's required multiple."""
+    m = _SNAP_MULT.get(KIND, 16)
+    return max(256, int(round(x / m)) * m)
 
 
 def snap_frames(f):
@@ -141,6 +163,7 @@ KEYS = {
     "image": "image", "init": "image",
     "n": "n", "batch": "n", "count": "n",
     "upscale": "upscale", "up": "upscale",
+    "fit": "fit",
 }
 DIRECTIVE = re.compile(r"^\s*([A-Za-z_]+)\s*[:=]\s*(.*?)\s*$")
 
@@ -203,18 +226,29 @@ def build_job(prompt, params, init_image):
             w, h = int(m.group(1)), int(m.group(2))
     w = _int(params.get("width")) or w
     h = _int(params.get("height")) or h
+    frames = snap_frames(_int(params.get("frames")) or FRAMES)
+    if KIND == "cog":
+        # CogVideoX only generates at its fixed training resolution and caps at
+        # 49 frames — overriding either raises inside the pipeline.
+        w, h = WIDTH, HEIGHT
+        frames = min(49, frames)
+    else:
+        w, h = snap(w), snap(h)
     return {
         "prompt": prompt,
         "neg": params.get("neg", NEGATIVE),
         "seed": _int(params.get("seed")),          # None -> random per clip
         "steps": _int(params.get("steps")) or STEPS,
         "cfg": _float(params.get("cfg"), CFG),
-        "width": snap(w),
-        "height": snap(h),
-        "frames": snap_frames(_int(params.get("frames")) or FRAMES),
+        "width": w,
+        "height": h,
+        "frames": frames,
         "fps": _int(params.get("fps")) or FPS,
         "n": _int(params.get("n")) or 1,
         "image": init_image,
+        # how an init image is made to fit a fixed render size: crop (cover, no
+        # distortion — default), pad (letterbox), or stretch (squish to fit).
+        "fit": (params.get("fit") or "crop").strip().lower(),
         # clamp to a sane 1x..4x (the x4 upscaler's range)
         "upscale": max(1.0, min(4.0, _float(params.get("upscale"), UPSCALE))),
     }
@@ -294,7 +328,8 @@ class Upscaler:
 # ---- image helpers -----------------------------------------------------------
 def fit_to_area(image, target_w, target_h):
     """Resize an init image to the render aspect/area: keep the image's aspect
-    ratio but match the target pixel area, snapped to /32 so the VAE is happy."""
+    ratio but match the target pixel area, snapped so the VAE is happy. Used for
+    Wan/LTX, which accept arbitrary sizes -> no cropping needed."""
     from PIL import Image
     area = target_w * target_h
     ar = image.width / image.height
@@ -303,13 +338,26 @@ def fit_to_area(image, target_w, target_h):
     return image.resize((w, h), Image.LANCZOS), w, h
 
 
+def resize_fixed(image, w, h, mode="crop"):
+    """Fit an init image into an EXACT (w, h) frame the model can't deviate from
+    (e.g. CogVideoX's 720x480). 'crop' fills the frame and centre-crops the
+    overflow (no distortion — the sane default), 'pad' letterboxes with black,
+    'stretch' squishes to fit (distorts)."""
+    from PIL import Image, ImageOps
+    if mode == "stretch":
+        return image.resize((w, h), Image.LANCZOS)
+    if mode == "pad":
+        return ImageOps.pad(image, (w, h), method=Image.LANCZOS, color=(0, 0, 0))
+    return ImageOps.fit(image, (w, h), method=Image.LANCZOS, centering=(0.5, 0.5))
+
+
 # ---- model loading (once) ----------------------------------------------------
 class Generator:
     def __init__(self):
-        log(f"loading {MODEL}  (kind={KIND}, tag={TAG}, offload={OFFLOAD}, "
-            f"steps={STEPS}, cfg={CFG}, {WIDTH}x{HEIGHT}x{FRAMES}@{FPS}fps)")
+        log(f"loading {MODEL}  (kind={KIND}, tag={TAG}, base={'i2v' if BASE_I2V else 't2v'}, "
+            f"offload={OFFLOAD}, steps={STEPS}, cfg={CFG}, {WIDTH}x{HEIGHT}x{FRAMES}@{FPS}fps)")
         t0 = time.monotonic()
-        self.pipe = self._load_t2v()
+        self.pipe = self._load_base()
         self._i2v = None        # lazy: built on first prompt that supplies an image
         self._upscaler = None   # lazy: built on first prompt that needs upscaling
         log(f"model ready in {time.monotonic() - t0:.0f}s")
@@ -336,42 +384,47 @@ class Generator:
                     pass
         return pipe
 
-    def _load_t2v(self):
+    def _pipe_classes(self):
+        """(text-to-video class, image-to-video class) for this KIND."""
         if KIND == "ltx":
-            from diffusers import LTXPipeline
-            pipe = LTXPipeline.from_pretrained(MODEL, torch_dtype=torch.bfloat16)
-        else:
-            # Wan: the VAE wants float32 to avoid decode artifacts; the rest bf16.
-            from diffusers import WanPipeline, AutoencoderKLWan
+            from diffusers import LTXPipeline, LTXImageToVideoPipeline
+            return LTXPipeline, LTXImageToVideoPipeline
+        if KIND == "cog":
+            from diffusers import CogVideoXPipeline, CogVideoXImageToVideoPipeline
+            return CogVideoXPipeline, CogVideoXImageToVideoPipeline
+        from diffusers import WanPipeline, WanImageToVideoPipeline
+        return WanPipeline, WanImageToVideoPipeline
+
+    def _from_pretrained(self, Cls):
+        """Load a pipeline class from MODEL with the right dtype/VAE for the KIND."""
+        if KIND == "wan":
+            # Wan's VAE wants float32 to avoid decode artifacts; the rest bf16.
+            from diffusers import AutoencoderKLWan
             vae = AutoencoderKLWan.from_pretrained(MODEL, subfolder="vae",
                                                    torch_dtype=torch.float32)
-            pipe = WanPipeline.from_pretrained(MODEL, vae=vae,
-                                               torch_dtype=torch.bfloat16)
+            return Cls.from_pretrained(MODEL, vae=vae, torch_dtype=torch.bfloat16)
+        return Cls.from_pretrained(MODEL, torch_dtype=torch.bfloat16)
+
+    def _load_base(self):
+        """Load the base pipeline. If the checkpoint is itself an I2V model
+        (BASE_I2V), load its image-to-video pipeline directly; else text-to-video."""
+        t2v_cls, i2v_cls = self._pipe_classes()
+        pipe = self._from_pretrained(i2v_cls if BASE_I2V else t2v_cls)
         return self._configure(pipe)
 
     def _i2v_pipe(self):
-        """The image-to-video pipeline, built lazily. Reuse the already-loaded
-        T2V components where possible (no extra VRAM); fall back to a fresh load
-        if the I2V pipe needs extra modules (e.g. Wan's image encoder)."""
+        """The image-to-video pipeline for KINDs where ONE checkpoint serves both
+        modes (LTX, Wan-TI2V): build it lazily, reusing the already-loaded
+        components so it costs no extra VRAM; fall back to a fresh load if needed.
+        (When BASE_I2V, self.pipe is already the I2V pipeline — this isn't used.)"""
         if self._i2v is None:
-            if KIND == "ltx":
-                from diffusers import LTXImageToVideoPipeline as Cls
-            else:
-                from diffusers import WanImageToVideoPipeline as Cls
+            _, Cls = self._pipe_classes()
             try:
                 self._i2v = Cls(**self.pipe.components)
                 log(f"i2v: reusing loaded components for {Cls.__name__}")
             except Exception as e:
                 log(f"i2v: building {Cls.__name__} fresh ({type(e).__name__}: {e})")
-                if KIND == "ltx":
-                    self._i2v = Cls.from_pretrained(MODEL, torch_dtype=torch.bfloat16)
-                else:
-                    from diffusers import AutoencoderKLWan
-                    vae = AutoencoderKLWan.from_pretrained(MODEL, subfolder="vae",
-                                                           torch_dtype=torch.float32)
-                    self._i2v = Cls.from_pretrained(MODEL, vae=vae,
-                                                    torch_dtype=torch.bfloat16)
-                self._configure(self._i2v)
+                self._i2v = self._configure(self._from_pretrained(Cls))
         return self._i2v
 
     def _upscale(self, image, factor):
@@ -386,16 +439,19 @@ class Generator:
         if base_seed is None:
             base_seed = random.randint(0, 2**32 - 1)
 
+        has_image = job["image"] is not None
         init = None
         w, h = job["width"], job["height"]
-        if job["image"] is not None:
+        if has_image:
             init = load_image(str(job["image"])).convert("RGB")
-            # If the user gave no explicit size, follow the image's aspect ratio.
-            if "size" not in job.get("_explicit", ()):
-                init, w, h = fit_to_area(init, job["width"], job["height"])
+            # CogVideoX is locked to its training resolution, and an explicit
+            # 'size =' is a deliberate choice -> fit the image into (w, h) via the
+            # chosen mode (crop by default, no distortion). Otherwise follow the
+            # image's own aspect ratio (Wan/LTX accept arbitrary sizes).
+            if KIND == "cog" or "size" in job.get("_explicit", ()):
+                init = resize_fixed(init, w, h, job["fit"])
             else:
-                from PIL import Image
-                init = init.resize((w, h), Image.LANCZOS)
+                init, w, h = fit_to_area(init, job["width"], job["height"])
 
         for i in range(job["n"]):
             seed = base_seed + i
@@ -409,9 +465,10 @@ class Generator:
                 num_frames=job["frames"],
                 generator=gen,
             )
-            if init is not None:
+            if has_image:
                 kwargs["image"] = init
-                pipe = self._i2v_pipe()
+                # When BASE_I2V, self.pipe already IS the I2V pipeline.
+                pipe = self.pipe if BASE_I2V else self._i2v_pipe()
             else:
                 pipe = self.pipe
             frames = pipe(**kwargs).frames[0]   # list of PIL frames
@@ -424,6 +481,8 @@ class Generator:
             }
             if job["image"] is not None:
                 used["image"] = str(job["image"].name)
+                if KIND == "cog" or "size" in job.get("_explicit", ()):
+                    used["fit"] = job["fit"]
             if job["upscale"] > 1.0:
                 frames = [self._upscale(f, job["upscale"]) for f in frames]
                 used["upscale"] = job["upscale"]
@@ -472,6 +531,22 @@ def process(gen, prompt_path):
         log(f"skip {prompt_path.name}: empty prompt")
         return
     init_image = find_init_image(prompt_path, params)
+    if BASE_I2V and init_image is None:
+        # The loaded checkpoint is image-to-video only (e.g. CogVideoX-5b-I2V,
+        # Wan2.1-I2V) — it has nothing to animate without an image.
+        log(f"skip {prompt_path.name}: {MODEL} is an image-to-video model — add an "
+            f"image (a same-named file beside the prompt, or 'image = ...').")
+        return
+    if init_image is not None and KIND == "wan" and not BASE_I2V:
+        # Wan2.2 TI2V-5B conditions on an image by latent replacement, but the
+        # diffusers WanImageToVideoPipeline feeds concatenated channels (48+48+4)
+        # -> patch_embedding shape mismatch. Steer I2V to LTX or CogVideoX, which
+        # support it cleanly. (To use a real Wan I2V checkpoint, set I2V=1 + a
+        # Wan2.1-I2V model so it loads the I2V pipeline directly.)
+        log(f"skip {prompt_path.name}: Wan2.2-5B image-to-video isn't supported via "
+            f"this pipeline. Use the LTX or CogVideoX (cog) profile for I2V, or remove "
+            f"the image for text-to-video.")
+        return
     job = build_job(prompt, params, init_image)
     job["_explicit"] = set(params)     # so run() knows if 'size' was given
     stem = prompt_path.stem

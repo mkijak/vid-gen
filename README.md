@@ -4,10 +4,13 @@ Standalone, containerized **diffusers** pipeline: text prompt (and optionally an
 image) in → MP4 out. Sibling of `../img`, same watch-folder workflow.
 Two interchangeable models so you can compare them on the same prompt:
 
-- **Wan 2.x** — best open-weight quality + prompt adherence. The default
-  **Wan2.2 TI2V-5B** does both text-to-video **and** image-to-video and fits 16 GB
-  with offload. Swap in **Wan2.1 T2V-1.3B** for faster text-only runs.
-- **LTX-Video 2B** — very fast, near-real-time, lightweight. Also does T2V and I2V.
+- **Wan 2.x** — best open-weight *text-to-video* quality + prompt adherence. The
+  default **Wan2.2 TI2V-5B** runs text-to-video and fits 16 GB with offload. Swap
+  in **Wan2.1 T2V-1.3B** for faster runs. (Its diffusers I2V isn't wired up — use
+  LTX or Cog for image-to-video.)
+- **LTX-Video 2B** — very fast, near-real-time, lightweight. Does T2V **and** I2V.
+- **CogVideoX-5B-I2V** — the higher-quality **image-to-video** option; slower, but
+  better motion/coherence. Image-to-video only, locked to 720×480.
 
 ```
 vid/
@@ -50,6 +53,11 @@ a cached volume (only once).
 **LTX-Video:**
 ```bash
 docker compose --profile ltx up -d --build
+```
+
+**CogVideoX-5B-I2V** (image-to-video only — needs an image beside each prompt):
+```bash
+docker compose --profile cog up -d --build      # first run pulls ~5B weights
 ```
 
 Then drop a prompt and watch:
