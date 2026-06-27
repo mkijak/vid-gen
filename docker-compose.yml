@@ -1,0 +1,80 @@
+# Two profiles, one clip. Run ONE at a time — video transformers want the whole
+# 16GB to themselves. Outputs are model-tagged, so the two takes of one prompt
+# coexist for comparison.
+#
+#   Wan 2.x:      docker compose --profile wan up -d --build
+#   LTX-Video:    docker compose --profile ltx up -d --build
+#
+# Drop a prompt .txt into ./vid-gen/input ; MP4s land in ./vid-gen/output
+# (<name>.wan.mp4 / <name>.ltx.mp4) with a sidecar <name>.<tag>.json of all
+# parameters. For image-to-video, drop a same-named image beside the prompt
+# (castle.txt + castle.png) or set 'image = ...' in the prompt file.
+
+x-common: &common
+  build: .
+  image: video-gen:latest
+  env_file:
+    - path: .env
+      required: false
+  volumes:
+    - ./vid-gen/input:/data/input     # SMB-share the vid-gen/ folder from Windows: prompts (+ images) in...
+    - ./vid-gen/output:/data/output   # ...clips out
+    - ./models:/models                # drop local .safetensors here if you swap models
+    - ./gen.py:/app/gen.py            # live-mount: code tweaks need only `restart`, not a rebuild
+    - hf-cache:/cache/hf              # caches downloaded weights once
+  restart: unless-stopped
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+services:
+  # --- Wan 2.x: best open-weight quality + prompt adherence. The TI2V-5B default
+  #     does BOTH text-to-video and image-to-video and fits 16GB with offload.
+  #     Swap WAN_MODEL to Wan-AI/Wan2.1-T2V-1.3B-Diffusers for a faster T2V-only run.
+  wan:
+    <<: *common
+    profiles: ["wan"]
+    environment:
+      MODEL_TYPE: wan
+      MODEL: ${WAN_MODEL:-Wan-AI/Wan2.2-TI2V-5B-Diffusers}
+      TAG: wan
+      DEVICE: cuda
+      STEPS: ${WAN_STEPS:-40}
+      CFG: ${WAN_CFG:-5.0}
+      WIDTH: ${WAN_WIDTH:-832}
+      HEIGHT: ${WAN_HEIGHT:-480}
+      NUM_FRAMES: ${WAN_FRAMES:-81}
+      FPS: ${WAN_FPS:-16}
+      OFFLOAD: ${WAN_OFFLOAD:-1}
+      NEGATIVE: ${NEGATIVE:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+      # Let the CUDA allocator grow/shrink instead of hoarding fragmented blocks.
+      # Must be an env var (read before torch inits CUDA), not set from Python.
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+
+  # --- LTX-Video 2B: very fast, near-real-time, lightweight. Does T2V and I2V.
+  ltx:
+    <<: *common
+    profiles: ["ltx"]
+    environment:
+      MODEL_TYPE: ltx
+      MODEL: ${LTX_MODEL:-Lightricks/LTX-Video}
+      TAG: ltx
+      DEVICE: cuda
+      STEPS: ${LTX_STEPS:-50}
+      CFG: ${LTX_CFG:-3.0}
+      WIDTH: ${LTX_WIDTH:-704}
+      HEIGHT: ${LTX_HEIGHT:-480}
+      NUM_FRAMES: ${LTX_FRAMES:-121}
+      FPS: ${LTX_FPS:-24}
+      OFFLOAD: ${LTX_OFFLOAD:-1}
+      NEGATIVE: ${NEGATIVE:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+
+volumes:
+  hf-cache:

@@ -1,0 +1,12 @@
+.env
+vid-gen/input/*
+vid-gen/output/*
+models/*
+!**/.gitkeep
+__pycache__/
+*.pyc
+
+# IDE / local tool config — keep out of a shared repo
+.idea/
+.claude/
+*.swp

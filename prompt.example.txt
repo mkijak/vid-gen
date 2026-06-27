@@ -1,0 +1,26 @@
+# This whole file is a prompt. Lines starting with '#' are comments.
+# Lines like 'key = value' below tune the render and are stripped from the prompt.
+# Copy this into vid-gen/input/ (rename it, e.g. vid-gen/input/waves.txt) to generate.
+
+a slow aerial push-in over a storm-battered lighthouse at dusk, waves crashing,
+dramatic moving clouds, cinematic, photorealistic
+
+# --- optional knobs (delete any you don't need) ---
+neg     = blurry, distorted, low quality, watermark, text
+seed    = 42            # omit for a random seed (recorded in the sidecar .json anyway)
+size    = 832x480       # keep near the model's native size; go big via 'upscale'
+frames  = 81            # clip length, snapped to 8n+1 (81 @16fps ≈ 5s)
+fps     = 16            # Wan likes ~16, LTX ~24
+n       = 1             # generate this many (seed increments per clip)
+# steps/cfg default per profile (Wan 40 / 5.0, LTX 50 / 3.0). Uncomment to force:
+# steps = 40
+# cfg   = 5.0
+
+# --- image-to-video ---
+# Animate a still instead of pure text-to-video. Either set a path here:
+# image = waves.png      # absolute, or relative to this prompt file
+# ...or just drop a same-named image beside this file (waves.txt + waves.png) and
+# it's picked up automatically. The text prompt then describes the desired motion.
+
+# --- big output ---
+# upscale = 2           # render native, then 2x EACH FRAME with Real-ESRGAN (slow)
