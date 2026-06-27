@@ -52,9 +52,10 @@ services:
       OFFLOAD: ${WAN_OFFLOAD:-1}
       NEGATIVE: ${NEGATIVE:-}
       HF_TOKEN: ${HF_TOKEN:-}
-      # Let the CUDA allocator grow/shrink instead of hoarding fragmented blocks.
-      # Must be an env var (read before torch inits CUDA), not set from Python.
-      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      # CUDA allocator tuning. Left EMPTY by default: expandable_segments:True
+      # trips an internal assert in the Wan fp32 VAE (ExpandableSegment handles_).
+      # Set ALLOC_CONF=expandable_segments:True in .env only if you need it.
+      PYTORCH_CUDA_ALLOC_CONF: ${ALLOC_CONF:-}
 
   # --- LTX-Video 2B: very fast, near-real-time, lightweight. Does T2V and I2V.
   ltx:
@@ -74,7 +75,7 @@ services:
       OFFLOAD: ${LTX_OFFLOAD:-1}
       NEGATIVE: ${NEGATIVE:-}
       HF_TOKEN: ${HF_TOKEN:-}
-      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      PYTORCH_CUDA_ALLOC_CONF: ${ALLOC_CONF:-}
 
 volumes:
   hf-cache:
